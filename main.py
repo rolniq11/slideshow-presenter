@@ -2,32 +2,36 @@
 """
 Slideshow Presenter
 --------------------
-A lightweight photo viewer + slideshow app.
+A lightweight photo viewer + slideshow app with a dark, photo-first look.
 
-- Setup window: pick folders, choose the order, whether to include
-  subfolders, interval and captions, then start a fullscreen slideshow or
-  browse the pictures in a window.
+- Setup window: your folders shown as cover tiles, with the order,
+  subfolder, interval and caption options underneath. Play starts the
+  fullscreen slideshow; Browse (or clicking a tile) opens the viewer.
 - Viewer window: opened when the app is launched on a picture (e.g. via
-  "Open With" / double-click). Shows that picture in a normal window, lets
-  you step through the other pictures in the same folder, and start the
-  fullscreen slideshow manually from whatever picture you are on.
+  "Open With" / double-click). Shows the picture with a floating control bar
+  that fades out, and a filmstrip of thumbnails to jump between pictures.
+  The fullscreen slideshow is started manually from there.
 
 Standard library + Pillow only (no heavyweight frameworks).
 """
 
 import json
 import os
+import queue
 import random
 import re
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from tkinter import filedialog, messagebox
 from urllib.parse import unquote, urlparse
 
 try:
-    from PIL import Image, ImageOps, ImageTk
+    from PIL import Image, ImageDraw, ImageOps, ImageTk
 except ImportError:
     print("Pillow is required. Install it with: pip3 install pillow")
     sys.exit(1)
@@ -40,6 +44,7 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".
 
 DEFAULT_INTERVAL = 5  # seconds
 CONTROLS_HIDE_DELAY_MS = 2500
+INTERVAL_CHOICES = [2, 3, 5, 8, 10, 15, 20, 30, 60]
 
 # (label shown in the UI, internal key stored in config.json)
 # "date_newest"/"date_oldest" keep their original keys (modification date)
@@ -70,7 +75,55 @@ DEFAULT_CONFIG = {
     "include_subfolders": True,
     # Viewer opened on a clicked picture: only that picture's folder by default.
     "viewer_include_subfolders": False,
+    "show_filmstrip": True,
 }
+
+# -- theme ------------------------------------------------------------------
+BG = "#111111"          # window background
+VIEWER_BG = "#0b0b0b"   # behind photos
+SURFACE = "#1d1d1d"     # tiles
+SURFACE_HI = "#2a2a2a"  # hover
+CHIP = "#222222"        # floating bars, buttons
+BORDER = "#333333"
+TEXT = "#eeeeee"
+MUTED = "#9a9a9a"
+FAINT = "#5e5e5e"
+ACCENT = "#f0997b"      # coral
+ACCENT_HI = "#f5b29a"
+ON_ACCENT = "#4a1b0c"
+
+FONTS = {}
+
+
+def init_fonts(root):
+    families = set(tkfont.families(root))
+    family = next(
+        (f for f in ("Segoe UI", "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans") if f in families),
+        "TkDefaultFont",
+    )
+    FONTS["title"] = tkfont.Font(root, family=family, size=18, weight="bold")
+    FONTS["body"] = tkfont.Font(root, family=family, size=10)
+    FONTS["bold"] = tkfont.Font(root, family=family, size=10, weight="bold")
+    FONTS["small"] = tkfont.Font(root, family=family, size=9)
+    FONTS["big"] = tkfont.Font(root, family=family, size=12)
+
+
+def dark_title_bar(win):
+    """Ask Windows 10/11 to draw a dark title bar (no-op elsewhere)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
+            ) == 0:
+                break
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +141,7 @@ def load_config():
         pass
     if data.get("order") not in ORDER_KEYS:
         data["order"] = DEFAULT_ORDER
+    data["interval"] = _parse_interval(data.get("interval"))
     return data
 
 
@@ -106,6 +160,13 @@ def update_config(**changes):
     cfg.update(changes)
     save_config(cfg)
     return cfg
+
+
+def _parse_interval(value):
+    try:
+        return max(1, int(float(value)))
+    except (TypeError, ValueError):
+        return DEFAULT_INTERVAL
 
 
 # ---------------------------------------------------------------------------
@@ -184,9 +245,6 @@ def _size(path):
     return st.st_size if st else 0
 
 
-_EXIF_DATE_TAGS = (36867, 36868, 306)  # DateTimeOriginal, DateTimeDigitized, DateTime
-
-
 def _date_taken(path):
     """EXIF 'date taken', falling back to modification time."""
     try:
@@ -195,10 +253,10 @@ def _date_taken(path):
             values = []
             try:
                 sub = exif.get_ifd(0x8769)  # Exif sub-IFD
-                values += [sub.get(36867), sub.get(36868)]
+                values += [sub.get(36867), sub.get(36868)]  # DateTimeOriginal, Digitized
             except Exception:
                 pass
-            values.append(exif.get(306))
+            values.append(exif.get(306))  # DateTime
             for val in values:
                 if not val:
                     continue
@@ -247,13 +305,6 @@ def _order_label(key):
     return ORDER_OPTIONS[0][0]
 
 
-def _order_key(label):
-    for lbl, k in ORDER_OPTIONS:
-        if lbl == label:
-            return k
-    return DEFAULT_ORDER
-
-
 def _same_path(a, b):
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
@@ -266,6 +317,10 @@ def _index_of(images, path):
             return i
     return -1
 
+
+# ---------------------------------------------------------------------------
+# image loading
+# ---------------------------------------------------------------------------
 
 def load_image(path, target_size=None):
     """Open an image, apply its EXIF rotation and return an RGB PIL image.
@@ -285,32 +340,405 @@ def load_image(path, target_size=None):
     return img
 
 
+def make_thumbnail(path, size, radius=6):
+    """Cropped-to-fill thumbnail with transparent rounded corners (RGBA)."""
+    img = load_image(path, (size[0] * 2, size[1] * 2))
+    img = ImageOps.fit(img, size, Image.LANCZOS).convert("RGBA")
+    if radius:
+        mask = Image.new("L", size, 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] - 1, size[1] - 1), radius, fill=255)
+        img.putalpha(mask)
+    return img
+
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+
+
+class BackgroundJobs:
+    """Run work on a thread pool and deliver results on the Tk thread."""
+
+    def __init__(self, widget):
+        self.widget = widget
+        self.q = queue.Queue()
+        self.alive = True
+        self._poll()
+
+    def submit(self, func, callback, *args):
+        def run():
+            try:
+                result = func(*args)
+            except Exception as exc:
+                print(f"[slideshow-presenter] background job failed: {exc}", file=sys.stderr)
+                result = None
+            self.q.put((callback, result))
+
+        _EXECUTOR.submit(run)
+
+    def _poll(self):
+        if not self.alive:
+            return
+        try:
+            while True:
+                callback, result = self.q.get_nowait()
+                try:
+                    callback(result)
+                except Exception as exc:
+                    print(f"[slideshow-presenter] callback failed: {exc}", file=sys.stderr)
+        except queue.Empty:
+            pass
+        try:
+            self.widget.after(40, self._poll)
+        except tk.TclError:
+            self.alive = False
+
+    def stop(self):
+        self.alive = False
+
+
+# ---------------------------------------------------------------------------
+# drawing helpers & custom widgets
+# ---------------------------------------------------------------------------
+
+def round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=16, **kw)
+
+
+# Icons are drawn as shapes, so they look crisp and don't depend on fonts.
+def icon_prev(c, x, y, color, tags=()):
+    c.create_line(x + 3, y - 6, x - 3, y, x + 3, y + 6, fill=color, width=2,
+                  capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags)
+
+
+def icon_next(c, x, y, color, tags=()):
+    c.create_line(x - 3, y - 6, x + 3, y, x - 3, y + 6, fill=color, width=2,
+                  capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags)
+
+
+def icon_play(c, x, y, color, tags=()):
+    c.create_polygon(x - 4, y - 6, x - 4, y + 6, x + 6, y, fill=color, outline=color,
+                     joinstyle=tk.ROUND, tags=tags)
+
+
+def icon_pause(c, x, y, color, tags=()):
+    c.create_rectangle(x - 5, y - 6, x - 2, y + 6, fill=color, outline="", tags=tags)
+    c.create_rectangle(x + 2, y - 6, x + 5, y + 6, fill=color, outline="", tags=tags)
+
+
+def icon_dots(c, x, y, color, tags=()):
+    for dx in (-6, 0, 6):
+        c.create_oval(x + dx - 1.8, y - 1.8, x + dx + 1.8, y + 1.8, fill=color, outline="", tags=tags)
+
+
+def icon_close(c, x, y, color, tags=()):
+    c.create_line(x - 5, y - 5, x + 5, y + 5, fill=color, width=2, capstyle=tk.ROUND, tags=tags)
+    c.create_line(x - 5, y + 5, x + 5, y - 5, fill=color, width=2, capstyle=tk.ROUND, tags=tags)
+
+
+def icon_plus(c, x, y, color, tags=()):
+    c.create_line(x - 5, y, x + 5, y, fill=color, width=2, capstyle=tk.ROUND, tags=tags)
+    c.create_line(x, y - 5, x, y + 5, fill=color, width=2, capstyle=tk.ROUND, tags=tags)
+
+
+def icon_minus(c, x, y, color, tags=()):
+    c.create_line(x - 5, y, x + 5, y, fill=color, width=2, capstyle=tk.ROUND, tags=tags)
+
+
+def icon_chevron_down(c, x, y, color, tags=()):
+    c.create_line(x - 4, y - 2, x, y + 2, x + 4, y - 2, fill=color, width=2,
+                  capstyle=tk.ROUND, joinstyle=tk.ROUND, tags=tags)
+
+
+def icon_grid(c, x, y, color, tags=()):
+    for dx in (-4, 3):
+        for dy in (-4, 3):
+            c.create_rectangle(x + dx - 2, y + dy - 2, x + dx + 2, y + dy + 2, fill=color, outline="", tags=tags)
+
+
+ICON_W = 14
+
+
+def dark_menu(parent):
+    return tk.Menu(parent, tearoff=0, bg=SURFACE, fg=TEXT, activebackground=SURFACE_HI,
+                   activeforeground=TEXT, selectcolor=ACCENT, bd=0, relief=tk.FLAT,
+                   font=FONTS["body"])
+
+
+class PillButton(tk.Canvas):
+    """Rounded button drawn on a canvas. kind: primary | secondary | ghost."""
+
+    def __init__(self, parent, text="", command=None, kind="secondary", icon=None,
+                 trailing=None, bg=BG, height=34, padx=16, font=None):
+        super().__init__(parent, height=height, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.text, self.icon, self.trailing = text, icon, trailing
+        self.command, self.kind, self.padx, self.h = command, kind, padx, height
+        self.font = font or FONTS["body"]
+        self.parent_bg = bg
+        self.hover = False
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self._draw()
+
+    def _set_hover(self, value):
+        self.hover = value
+        self._draw()
+
+    def _colors(self):
+        if self.kind == "primary":
+            return (ACCENT_HI if self.hover else ACCENT), None, ON_ACCENT
+        if self.kind == "ghost":
+            return (SURFACE_HI if self.hover else self.parent_bg), None, TEXT
+        return (SURFACE_HI if self.hover else CHIP), BORDER, TEXT
+
+    def _content_width(self):
+        w = 0
+        if self.icon:
+            w += ICON_W
+        if self.text:
+            w += (8 if self.icon else 0) + self.font.measure(self.text)
+        if self.trailing:
+            w += 8 + 10
+        return w
+
+    def _draw(self):
+        self.delete("all")
+        cw = self._content_width()
+        w = max(cw + 2 * self.padx, self.h)
+        self.config(width=w)
+        fill, outline, fg = self._colors()
+        round_rect(self, 1, 1, w - 1, self.h - 1, (self.h - 2) / 2, fill=fill, outline=outline or fill)
+        x, cy = (w - cw) / 2, self.h / 2
+        if self.icon:
+            self.icon(self, x + ICON_W / 2, cy, fg)
+            x += ICON_W + (8 if self.text else 0)
+        if self.text:
+            self.create_text(x, cy, text=self.text, anchor="w", font=self.font, fill=fg)
+            x += self.font.measure(self.text) + 8
+        if self.trailing:
+            self.trailing(self, x + 5, cy, fg)
+
+    def set_text(self, text):
+        self.text = text
+        self._draw()
+
+    def _on_click(self, event):
+        if self.command and 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.h:
+            self.command()
+
+
+class Toggle(tk.Canvas):
+    """A switch with a label, bound to a BooleanVar."""
+
+    def __init__(self, parent, text, variable, command=None, bg=BG):
+        self.font = FONTS["body"]
+        self.text, self.var, self.command = text, variable, command
+        self.enabled = True
+        super().__init__(parent, width=36 + 10 + self.font.measure(text) + 2, height=30, bg=bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<ButtonRelease-1>", self._toggle)
+        self._trace = variable.trace_add("write", lambda *_: self._draw())
+        self.bind("<Destroy>", lambda e: self._untrace())
+        self._draw()
+
+    def _untrace(self):
+        try:
+            self.var.trace_remove("write", self._trace)
+        except Exception:
+            pass
+
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+        self.config(cursor="hand2" if enabled else "")
+        self._draw()
+
+    def _toggle(self, _event=None):
+        if not self.enabled:
+            return
+        self.var.set(not self.var.get())
+        if self.command:
+            self.command()
+
+    def _draw(self):
+        self.delete("all")
+        on = bool(self.var.get())
+        track = ACCENT if on and self.enabled else SURFACE_HI
+        round_rect(self, 1, 6, 35, 24, 9, fill=track, outline=track)
+        kx = 26 if on else 10
+        knob = "#ffffff" if self.enabled else FAINT
+        self.create_oval(kx - 7, 8, kx + 7, 22, fill=knob, outline="")
+        self.create_text(46, 15, text=self.text, anchor="w", font=self.font,
+                         fill=TEXT if self.enabled else FAINT)
+
+
+class Stepper(tk.Frame):
+    """[−] 5 s [+] bound to an IntVar."""
+
+    def __init__(self, parent, label, variable, lo=1, hi=3600, suffix=" s", command=None, bg=BG):
+        super().__init__(parent, bg=bg)
+        self.var, self.lo, self.hi, self.suffix, self.command = variable, lo, hi, suffix, command
+        tk.Label(self, text=label, bg=bg, fg=MUTED, font=FONTS["body"]).pack(side=tk.LEFT, padx=(0, 8))
+        PillButton(self, icon=icon_minus, command=lambda: self._step(-1), bg=bg, height=30, padx=8).pack(side=tk.LEFT)
+        self.label = tk.Label(self, bg=bg, fg=TEXT, font=FONTS["bold"], width=5)
+        self.label.pack(side=tk.LEFT)
+        PillButton(self, icon=icon_plus, command=lambda: self._step(1), bg=bg, height=30, padx=8).pack(side=tk.LEFT)
+        self._trace = variable.trace_add("write", lambda *_: self._refresh())
+        self.bind("<Destroy>", lambda e: self._untrace())
+        self._refresh()
+
+    def _untrace(self):
+        try:
+            self.var.trace_remove("write", self._trace)
+        except Exception:
+            pass
+
+    def _step(self, delta):
+        self.var.set(max(self.lo, min(self.hi, self.var.get() + delta)))
+        if self.command:
+            self.command()
+
+    def _refresh(self):
+        try:
+            self.label.config(text=f"{self.var.get()}{self.suffix}")
+        except (tk.TclError, ValueError):
+            pass
+
+
+class CanvasPillBar:
+    """A floating rounded control bar drawn directly on a canvas, so it can
+    sit on top of the photo and be shown/hidden as a whole."""
+
+    H = 42
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.font = FONTS["body"]
+        self.items = []
+        self.tag = f"pillbar{id(self)}"
+        self.visible = True
+        self.anchor = None
+        self.bbox = None
+
+    def add(self, key, icon=None, text=None, command=None, accent=False, min_w=0, muted=False):
+        self.items.append(dict(key=key, icon=icon, text=text, command=command,
+                               accent=accent, min_w=min_w, muted=muted))
+
+    def update(self, key, **changes):
+        for item in self.items:
+            if item["key"] == key:
+                item.update(changes)
+        self.redraw()
+
+    def place(self, cx, bottom):
+        self.anchor = (cx, bottom)
+        self.redraw()
+
+    def _width(self, item):
+        w = 0
+        if item["icon"]:
+            w += ICON_W
+        if item["text"]:
+            w += (6 if item["icon"] else 0) + self.font.measure(item["text"])
+        return max(w + 24, item["min_w"], 36)
+
+    def redraw(self):
+        c = self.canvas
+        c.delete(self.tag)
+        if not self.anchor:
+            return
+        cx, bottom = self.anchor
+        widths = [self._width(it) for it in self.items]
+        total = sum(widths) + 10
+        x0, y0 = cx - total / 2, bottom - self.H
+        round_rect(c, x0, y0, x0 + total, bottom, self.H / 2, fill=CHIP, outline=BORDER, tags=(self.tag,))
+        x, cy = x0 + 5, y0 + self.H / 2
+        for item, w in zip(self.items, widths):
+            itag = f"{self.tag}_{item['key']}"
+            if item["accent"]:
+                fill, hover, fg = ACCENT, ACCENT_HI, ON_ACCENT
+            else:
+                fill, hover = CHIP, SURFACE_HI
+                fg = MUTED if (item["muted"] or not item["command"]) else TEXT
+            bg = round_rect(c, x, y0 + 5, x + w, bottom - 5, (self.H - 10) / 2,
+                            fill=fill, outline=fill, tags=(self.tag, itag))
+            content = (ICON_W if item["icon"] else 0) + (
+                (6 if item["icon"] else 0) + self.font.measure(item["text"]) if item["text"] else 0)
+            sx = x + (w - content) / 2
+            if item["icon"]:
+                item["icon"](c, sx + ICON_W / 2, cy, fg, (self.tag, itag))
+                sx += ICON_W + 6
+            if item["text"]:
+                c.create_text(sx, cy, text=item["text"], anchor="w", font=self.font, fill=fg,
+                              tags=(self.tag, itag))
+            if item["command"]:
+                cmd = item["command"]
+                c.tag_bind(itag, "<Enter>", lambda e, b=bg, h=hover: (c.itemconfigure(b, fill=h, outline=h),
+                                                                      c.config(cursor="hand2")))
+                c.tag_bind(itag, "<Leave>", lambda e, b=bg, f=fill: (c.itemconfigure(b, fill=f, outline=f),
+                                                                     c.config(cursor="")))
+                c.tag_bind(itag, "<ButtonRelease-1>", lambda e, cmd=cmd: cmd())
+            x += w
+        self.bbox = (x0, y0, x0 + total, bottom)
+        c.itemconfigure(self.tag, state="normal" if self.visible else "hidden")
+        c.tag_raise(self.tag)
+
+    def show(self):
+        self.visible = True
+        self.canvas.itemconfigure(self.tag, state="normal")
+
+    def hide(self):
+        self.visible = False
+        self.canvas.itemconfigure(self.tag, state="hidden")
+
+    def contains(self, x, y):
+        if not self.bbox:
+            return False
+        x0, y0, x1, y1 = self.bbox
+        return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def draw_chip_text(canvas, x, y, parts, tag, anchor="nw"):
+    """A rounded dark chip with text parts [(text, font, color), ...]."""
+    canvas.delete(tag)
+    if not parts:
+        return
+    cx = x + 14
+    cy = y + 17
+    ids = []
+    for text, font, color in parts:
+        t = canvas.create_text(cx, cy, text=text, anchor="w", font=font, fill=color, tags=(tag,))
+        ids.append(t)
+        cx = canvas.bbox(t)[2] + 10
+    right = cx + 4
+    if anchor == "sw":
+        canvas.move(tag, 0, -34)
+        y -= 34
+    rect = round_rect(canvas, x, y, right, y + 34, 17, fill=CHIP, outline=BORDER, tags=(tag,))
+    canvas.tag_lower(rect, ids[0])
+
+
 # ---------------------------------------------------------------------------
 # small Tk helpers
 # ---------------------------------------------------------------------------
 
-def _fit_and_center(win, min_w=480, min_h=320, pad_w=24, pad_h=24):
-    """Size a Tk window to exactly fit its contents (plus a little padding)
-    and center it on screen, so the user never has to manually resize it
-    to see every control."""
-    win.update_idletasks()
-    req_w = win.winfo_reqwidth() + pad_w
-    req_h = win.winfo_reqheight() + pad_h
-    w = max(req_w, min_w)
-    h = max(req_h, min_h)
-    screen_w = win.winfo_screenwidth()
-    screen_h = win.winfo_screenheight()
-    x = max(0, (screen_w - w) // 2)
-    y = max(0, (screen_h - h) // 2)
-    win.geometry(f"{w}x{h}+{x}+{y}")
-    win.minsize(w, h)
+def _center_window(win, w, h):
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    w, h = min(w, sw - 40), min(h, sh - 80)
+    win.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2 - 20)}")
 
 
-def _parse_interval(value):
-    try:
-        return max(1, int(float(value)))
-    except (TypeError, ValueError):
-        return DEFAULT_INTERVAL
+def _elide(text, font, max_w):
+    if font.measure(text) <= max_w:
+        return text
+    while text and font.measure(text + "…") > max_w:
+        text = text[:-1]
+    return text + "…"
+
+
+def _plural(n, word):
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
 
 
 # ---------------------------------------------------------------------------
@@ -356,136 +784,314 @@ def parse_cli_args(argv):
 # setup window
 # ---------------------------------------------------------------------------
 
+TILE_W, TILE_H = 188, 172
+COVER_SIZE = (172, 112)
+TILE_GAP = 14
+
+
+def folder_summary(folder, recursive):
+    """(photo count, cover thumbnail) for a folder. Runs in the background."""
+    images = scan_images([folder], recursive=recursive)
+    cover = None
+    if images:
+        direct = [p for p in images if _same_path(os.path.dirname(p), folder)]
+        pool = direct or images
+        pool.sort(key=lambda p: _natural_key(os.path.basename(p)))
+        for path in pool[:5]:
+            try:
+                cover = make_thumbnail(path, COVER_SIZE, radius=8)
+                break
+            except Exception:
+                continue
+    return len(images), cover
+
+
+class FolderTile(tk.Canvas):
+    def __init__(self, parent, folder, on_open, on_remove):
+        super().__init__(parent, width=TILE_W, height=TILE_H, bg=BG, highlightthickness=0, bd=0,
+                         cursor="hand2")
+        self.folder, self.on_open, self.on_remove = folder, on_open, on_remove
+        self.count = None
+        self.photo = None
+        self.hover = False
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self._draw()
+
+    def set_info(self, count, cover_pil):
+        self.count = count
+        self.photo = ImageTk.PhotoImage(cover_pil) if cover_pil is not None else None
+        self._draw()
+
+    def reset_info(self):
+        self.count = None
+        self._draw()
+
+    def _set_hover(self, value):
+        self.hover = value
+        self._draw()
+
+    def _remove_box(self):
+        return (TILE_W - 38, 14, TILE_W - 14, 38)
+
+    def _on_click(self, event):
+        x0, y0, x1, y1 = self._remove_box()
+        if x0 <= event.x <= x1 and y0 <= event.y <= y1:
+            self.on_remove(self.folder)
+        elif 0 <= event.x <= TILE_W and 0 <= event.y <= TILE_H:
+            self.on_open(self.folder)
+
+    def _draw(self):
+        self.delete("all")
+        round_rect(self, 0, 0, TILE_W, TILE_H, 12, fill=SURFACE_HI if self.hover else SURFACE,
+                   outline=SURFACE_HI if self.hover else SURFACE)
+        cx0, cy0 = 8, 8
+        if self.photo is not None:
+            self.create_image(cx0, cy0, image=self.photo, anchor="nw")
+        else:
+            round_rect(self, cx0, cy0, cx0 + COVER_SIZE[0], cy0 + COVER_SIZE[1], 8, fill=CHIP, outline=CHIP)
+            self.create_text(cx0 + COVER_SIZE[0] / 2, cy0 + COVER_SIZE[1] / 2,
+                             text="…" if self.count is None else "No photos", fill=FAINT, font=FONTS["body"])
+        name = os.path.basename(os.path.normpath(self.folder)) or self.folder
+        self.create_text(14, cy0 + COVER_SIZE[1] + 12, anchor="nw", fill=TEXT, font=FONTS["bold"],
+                         text=_elide(name, FONTS["bold"], TILE_W - 28))
+        detail = "Counting…" if self.count is None else _plural(self.count, "photo")
+        self.create_text(14, cy0 + COVER_SIZE[1] + 32, anchor="nw", fill=MUTED, font=FONTS["small"],
+                         text=detail)
+        if self.hover:
+            x0, y0, x1, y1 = self._remove_box()
+            self.create_oval(x0, y0, x1, y1, fill=CHIP, outline=BORDER)
+            icon_close(self, (x0 + x1) / 2, (y0 + y1) / 2, TEXT)
+
+
+class AddTile(tk.Canvas):
+    def __init__(self, parent, command):
+        super().__init__(parent, width=TILE_W, height=TILE_H, bg=BG, highlightthickness=0, bd=0,
+                         cursor="hand2")
+        self.command = command
+        self.hover = False
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", lambda e: self.command())
+        self._draw()
+
+    def _set_hover(self, value):
+        self.hover = value
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        fill = SURFACE if self.hover else BG
+        round_rect(self, 2, 2, TILE_W - 2, TILE_H - 2, 12, fill=fill, outline=FAINT, dash=(4, 4))
+        cx, cy = TILE_W / 2, TILE_H / 2 - 12
+        self.create_oval(cx - 18, cy - 18, cx + 18, cy + 18, fill=CHIP, outline=BORDER)
+        icon_plus(self, cx, cy, ACCENT)
+        self.create_text(cx, cy + 36, text="Add folder", fill=TEXT, font=FONTS["bold"])
+
+
 class SetupWindow:
-    """The launcher window: manage folders, set options, start or browse."""
+    """The launcher window: folders as cover tiles, options, Play / Browse."""
 
     def __init__(self, root):
         self.root = root
-        self.root.title(APP_NAME)
+        root.title(APP_NAME)
+        root.configure(bg=BG)
+        _center_window(root, 860, 640)
+        root.minsize(640, 480)
+        dark_title_bar(root)
 
-        self.config = load_config()
+        cfg = load_config()
+        self.folders = [f for f in cfg["folders"]]
+        self.order_var = tk.StringVar(value=cfg["order"])
+        self.subfolders_var = tk.BooleanVar(value=cfg["include_subfolders"])
+        self.interval_var = tk.IntVar(value=cfg["interval"])
+        self.captions_var = tk.BooleanVar(value=cfg["show_captions"])
 
-        main = ttk.Frame(root, padding=16)
-        main.pack(fill=tk.BOTH, expand=True)
+        self.jobs = BackgroundJobs(root)
+        self._gen = 0
+        self._tiles = {}
+        self._cols = 0
 
-        ttk.Label(main, text=APP_NAME, font=("TkDefaultFont", 16, "bold")).pack(anchor="w")
-        ttk.Label(
-            main,
-            text="Add one or more folders, then start the slideshow or browse the\n"
-                 "pictures in a window. Images are shown in the order you choose below.",
-            justify="left",
-        ).pack(anchor="w", pady=(2, 12))
+        # header
+        header = tk.Frame(root, bg=BG)
+        header.pack(fill=tk.X, padx=28, pady=(24, 12))
+        tk.Label(header, text="Your folders", font=FONTS["title"], bg=BG, fg=TEXT).pack(anchor="w")
+        self.summary_var = tk.StringVar()
+        tk.Label(header, textvariable=self.summary_var, font=FONTS["body"], bg=BG, fg=MUTED).pack(anchor="w")
 
-        list_frame = ttk.Frame(main)
-        list_frame.pack(fill=tk.BOTH, expand=True)
+        # footer (packed before the grid so it always stays visible)
+        footer = tk.Frame(root, bg=BG)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, padx=28, pady=(6, 22))
+        PillButton(footer, text="Play", icon=icon_play, kind="primary", command=self.start_slideshow,
+                   height=40, padx=22, font=FONTS["bold"]).pack(side=tk.RIGHT)
+        PillButton(footer, text="Browse", icon=icon_grid, command=self.open_viewer,
+                   height=40, padx=18).pack(side=tk.RIGHT, padx=(0, 10))
+        tk.Label(footer, text="Click a folder to browse it  ·  Esc closes windows",
+                 font=FONTS["small"], bg=BG, fg=FAINT).pack(side=tk.LEFT)
 
-        self.listbox = tk.Listbox(list_frame, selectmode=tk.EXTENDED, height=8, width=64)
-        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.listbox.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.listbox.config(yscrollcommand=scrollbar.set)
+        opts = tk.Frame(root, bg=BG)
+        opts.pack(side=tk.BOTTOM, fill=tk.X, padx=28, pady=(14, 8))
+        self.order_btn = PillButton(opts, text="", trailing=icon_chevron_down, command=self._order_menu)
+        self.order_btn.pack(side=tk.LEFT)
+        Toggle(opts, "Include subfolders", self.subfolders_var,
+               command=self._on_subfolders_change).pack(side=tk.LEFT, padx=(20, 0))
+        Toggle(opts, "Captions", self.captions_var, command=self._save).pack(side=tk.LEFT, padx=(16, 0))
+        Stepper(opts, "Interval", self.interval_var, command=self._save).pack(side=tk.RIGHT)
+        tk.Frame(root, bg=BORDER, height=1).pack(side=tk.BOTTOM, fill=tk.X, padx=28)
 
-        for folder in self.config["folders"]:
-            self.listbox.insert(tk.END, folder)
+        # scrollable tile grid
+        self.grid_canvas = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0)
+        self.grid_canvas.pack(fill=tk.BOTH, expand=True, padx=(21, 21))
+        self.grid_frame = tk.Frame(self.grid_canvas, bg=BG)
+        self.grid_canvas.create_window(0, 0, window=self.grid_frame, anchor="nw")
+        self.grid_frame.bind("<Configure>", lambda e: self.grid_canvas.configure(
+            scrollregion=self.grid_canvas.bbox("all")))
+        self.grid_canvas.bind("<Configure>", lambda e: self._layout())
+        root.bind_all("<MouseWheel>", self._on_wheel)
+        root.bind_all("<Button-4>", lambda e: self._scroll(-1))
+        root.bind_all("<Button-5>", lambda e: self._scroll(1))
+        root.bind("<Return>", lambda e: self.start_slideshow())
 
-        btn_row = ttk.Frame(main)
-        btn_row.pack(fill=tk.X, pady=(8, 12))
-        ttk.Button(btn_row, text="Add Folder…", command=self.add_folder).pack(side=tk.LEFT)
-        ttk.Button(btn_row, text="Remove Selected", command=self.remove_selected).pack(side=tk.LEFT, padx=(8, 0))
+        self._refresh_order_button()
+        self._rebuild_tiles()
 
-        options = ttk.Frame(main)
-        options.pack(fill=tk.X, pady=(0, 6))
+    # -- tiles -------------------------------------------------------------
 
-        ttk.Label(options, text="Interval (seconds):").grid(row=0, column=0, sticky="w")
-        self.interval_var = tk.StringVar(value=str(self.config.get("interval", DEFAULT_INTERVAL)))
-        ttk.Spinbox(options, from_=1, to=3600, width=6, textvariable=self.interval_var).grid(
-            row=0, column=1, sticky="w", padx=(6, 20)
-        )
+    def _rebuild_tiles(self):
+        for child in self.grid_frame.winfo_children():
+            child.destroy()
+        self._tiles = {}
+        for folder in self.folders:
+            self._tiles[folder] = FolderTile(self.grid_frame, folder, self._open_folder, self.remove_folder)
+        self._add_tile = AddTile(self.grid_frame, self.add_folder)
+        self._cols = 0
+        self._layout()
+        self._load_infos()
 
-        ttk.Label(options, text="Order:").grid(row=0, column=2, sticky="w")
-        self.order_var = tk.StringVar(value=_order_label(self.config.get("order", DEFAULT_ORDER)))
-        ttk.Combobox(
-            options,
-            textvariable=self.order_var,
-            values=[label for label, _key in ORDER_OPTIONS],
-            state="readonly",
-            width=28,
-        ).grid(row=0, column=3, sticky="w", padx=(6, 0))
+    def _layout(self):
+        width = max(self.grid_canvas.winfo_width(), TILE_W)
+        cols = max(1, (width + TILE_GAP) // (TILE_W + TILE_GAP))
+        widgets = list(self._tiles.values()) + [self._add_tile]
+        for i, w in enumerate(widgets):
+            w.grid(row=i // cols, column=i % cols, padx=TILE_GAP // 2, pady=TILE_GAP // 2, sticky="nw")
+        self._cols = cols
 
-        self.subfolders_var = tk.BooleanVar(value=self.config.get("include_subfolders", True))
-        ttk.Checkbutton(
-            options, text="Include pictures from subfolders", variable=self.subfolders_var
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
+    def _load_infos(self):
+        self._gen += 1
+        gen, recursive = self._gen, bool(self.subfolders_var.get())
+        for folder, tile in self._tiles.items():
+            tile.reset_info()
+            self.jobs.submit(folder_summary,
+                             lambda res, f=folder, g=gen: self._on_info(f, g, res),
+                             folder, recursive)
+        self._update_summary()
 
-        self.captions_var = tk.BooleanVar(value=self.config.get("show_captions", True))
-        ttk.Checkbutton(
-            options, text="Show filename / folder captions", variable=self.captions_var
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+    def _on_info(self, folder, gen, result):
+        tile = self._tiles.get(folder)
+        if gen != self._gen or tile is None or not tile.winfo_exists():
+            return
+        count, cover = result if result else (0, None)
+        tile.set_info(count, cover)
+        self._update_summary()
 
-        self.status_var = tk.StringVar(value="")
-        ttk.Label(main, textvariable=self.status_var, foreground="#666").pack(anchor="w", pady=(10, 0))
+    def _update_summary(self):
+        n = len(self.folders)
+        if not n:
+            self.summary_var.set("Add a folder of pictures to get started.")
+            return
+        counts = [t.count for t in self._tiles.values()]
+        if any(c is None for c in counts):
+            self.summary_var.set(f"{_plural(n, 'folder')}  ·  counting photos…")
+        else:
+            self.summary_var.set(f"{_plural(n, 'folder')}  ·  {_plural(sum(counts), 'photo')}")
 
-        start_row = ttk.Frame(main)
-        start_row.pack(fill=tk.X, pady=(12, 0))
-        ttk.Button(start_row, text="Start Slideshow", command=self.start_slideshow).pack(side=tk.RIGHT)
-        ttk.Button(start_row, text="Browse in Window", command=self.open_viewer).pack(
-            side=tk.RIGHT, padx=(0, 8)
-        )
+    def _on_wheel(self, event):
+        if event.widget.winfo_toplevel() is self.root:
+            self._scroll(-1 if event.delta > 0 else 1)
 
-        self._update_status()
-        _fit_and_center(self.root)
+    def _scroll(self, direction):
+        if self.grid_frame.winfo_height() > self.grid_canvas.winfo_height():
+            self.grid_canvas.yview_scroll(direction, "units")
 
-    def _folders(self):
-        return list(self.listbox.get(0, tk.END))
-
-    def _update_status(self):
-        n = len(self._folders())
-        self.status_var.set(f"{n} folder(s) selected." if n else "No folders added yet.")
+    # -- folder management --------------------------------------------------
 
     def add_folder(self):
-        folder = filedialog.askdirectory(title="Choose a folder with pictures")
-        if folder and folder not in self._folders():
-            self.listbox.insert(tk.END, folder)
-        self._update_status()
+        folder = filedialog.askdirectory(title="Choose a folder with pictures", parent=self.root)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        if any(_same_path(folder, f) for f in self.folders):
+            return
+        self.folders.append(folder)
+        self._save()
+        tile = FolderTile(self.grid_frame, folder, self._open_folder, self.remove_folder)
+        self._tiles[folder] = tile
+        self._layout()
+        gen = self._gen
+        self.jobs.submit(folder_summary, lambda res: self._on_info(folder, gen, res),
+                         folder, bool(self.subfolders_var.get()))
+        self._update_summary()
 
-    def remove_selected(self):
-        for index in reversed(self.listbox.curselection()):
-            self.listbox.delete(index)
-        self._update_status()
+    def remove_folder(self, folder):
+        if folder in self.folders:
+            self.folders.remove(folder)
+        tile = self._tiles.pop(folder, None)
+        if tile:
+            tile.destroy()
+        self._save()
+        self._layout()
+        self._update_summary()
 
-    def _persist_config(self):
-        interval = _parse_interval(self.interval_var.get())
-        self.config = load_config()
-        self.config["folders"] = self._folders()
-        self.config["interval"] = interval
-        self.config["show_captions"] = bool(self.captions_var.get())
-        self.config["order"] = _order_key(self.order_var.get())
-        self.config["include_subfolders"] = bool(self.subfolders_var.get())
-        save_config(self.config)
-        return interval
+    # -- options --------------------------------------------------------------
+
+    def _refresh_order_button(self):
+        self.order_btn.set_text(_order_label(self.order_var.get()))
+
+    def _order_menu(self):
+        menu = dark_menu(self.root)
+        for label, key in ORDER_OPTIONS:
+            menu.add_radiobutton(label=label, value=key, variable=self.order_var,
+                                 command=lambda: (self._refresh_order_button(), self._save()))
+        x = self.order_btn.winfo_rootx()
+        y = self.order_btn.winfo_rooty() + self.order_btn.winfo_height() + 4
+        menu.tk_popup(x, y)
+
+    def _on_subfolders_change(self):
+        self._save()
+        self._load_infos()
+
+    def _save(self):
+        update_config(
+            folders=list(self.folders),
+            order=self.order_var.get(),
+            include_subfolders=bool(self.subfolders_var.get()),
+            interval=_parse_interval(self.interval_var.get()),
+            show_captions=bool(self.captions_var.get()),
+        )
+
+    # -- actions --------------------------------------------------------------
 
     def _collect(self):
         """Scan + order the images. Returns the list, or None after warning."""
-        folders = self._folders()
-        if not folders:
-            messagebox.showwarning(APP_NAME, "Add at least one folder first.")
+        if not self.folders:
+            messagebox.showwarning(APP_NAME, "Add at least one folder first.", parent=self.root)
             return None
-        self._persist_config()
-        self.status_var.set("Scanning folders for images…")
+        self._save()
+        self.root.config(cursor="watch")
         self.root.update_idletasks()
-        images = scan_images(folders, recursive=self.config["include_subfolders"])
+        try:
+            images = scan_images(self.folders, recursive=bool(self.subfolders_var.get()))
+            if images:
+                order_images(images, self.order_var.get())
+        finally:
+            self.root.config(cursor="")
         if not images:
-            hint = "" if self.config["include_subfolders"] else (
-                "\n\nTip: tick \"Include pictures from subfolders\" if your pictures are in subfolders."
-            )
-            messagebox.showwarning(
-                APP_NAME, "No supported image files were found in the selected folders." + hint
-            )
-            self._update_status()
+            hint = "" if self.subfolders_var.get() else (
+                "\n\nTip: switch on \"Include subfolders\" if your pictures are in subfolders.")
+            messagebox.showwarning(APP_NAME, "No supported image files were found in these folders." + hint,
+                                   parent=self.root)
             return None
-        self.status_var.set(f"Sorting {len(images)} image(s)…")
-        self.root.update_idletasks()
-        order_images(images, self.config["order"])
         return images
 
     def start_slideshow(self):
@@ -496,33 +1102,37 @@ class SetupWindow:
         SlideshowWindow(
             self.root,
             images,
-            interval=self.config["interval"],
-            show_captions=self.config["show_captions"],
-            order=self.config["order"],
+            interval=_parse_interval(self.interval_var.get()),
+            show_captions=bool(self.captions_var.get()),
+            order=self.order_var.get(),
             on_close=self._on_child_close,
         )
 
-    def open_viewer(self):
-        if not self._folders():
-            messagebox.showwarning(APP_NAME, "Add at least one folder first.")
+    def open_viewer(self, folders=None):
+        folders = folders or list(self.folders)
+        if not folders:
+            messagebox.showwarning(APP_NAME, "Add at least one folder first.", parent=self.root)
             return
-        self._persist_config()
+        self._save()
         self.root.withdraw()
-        ViewerWindow(
-            self.root,
-            folders=self._folders(),
-            include_subfolders_key="include_subfolders",
-            on_close=self._on_child_close,
-        )
+        ViewerWindow(self.root, folders=folders, include_subfolders_key="include_subfolders",
+                     on_close=self._on_child_close)
+
+    def _open_folder(self, folder):
+        self.open_viewer([folder])
 
     def _on_child_close(self, *_args):
         # Options may have been changed from the viewer — reflect them here.
-        self.config = load_config()
-        self.order_var.set(_order_label(self.config["order"]))
-        self.subfolders_var.set(self.config["include_subfolders"])
-        self.interval_var.set(str(self.config["interval"]))
+        cfg = load_config()
+        subfolders_changed = bool(cfg["include_subfolders"]) != bool(self.subfolders_var.get())
+        self.order_var.set(cfg["order"])
+        self.subfolders_var.set(cfg["include_subfolders"])
+        self.interval_var.set(cfg["interval"])
+        self.captions_var.set(cfg["show_captions"])
+        self._refresh_order_button()
         self.root.deiconify()
-        self._update_status()
+        if subfolders_changed:
+            self._load_infos()
 
 
 # ---------------------------------------------------------------------------
@@ -530,14 +1140,12 @@ class SetupWindow:
 # ---------------------------------------------------------------------------
 
 class ViewerWindow:
-    """A normal (non-fullscreen) window showing one picture at a time.
+    """A normal (non-fullscreen) window showing one picture at a time, with
+    a floating control bar and a filmstrip of thumbnails."""
 
-    Step through the pictures with the arrow keys / buttons / mouse wheel,
-    change the order or the subfolder option, and start the fullscreen
-    slideshow from the current picture.
-    """
-
-    BG = "#1e1e1e"
+    THUMB = (84, 56)
+    STRIP_H = 80
+    THUMB_CACHE = 400
 
     def __init__(self, root, folders, files=None, start_path=None,
                  include_subfolders_key="viewer_include_subfolders", on_close=None):
@@ -551,87 +1159,72 @@ class ViewerWindow:
         self._current_pil = None
         self._tk_image = None
         self._resize_job = None
+        self._strip_job = None
+        self._hide_job = None
         self._cache = {}
         self._cache_lock = threading.Lock()
+        self._thumbs = OrderedDict()
+        self._thumb_pending = set()
+        self._strip_wanted = set()
         self._slideshow_open = False
+        self._closed = False
 
         cfg = load_config()
+        self.order_var = tk.StringVar(value=cfg["order"])
+        self.subfolders_var = tk.BooleanVar(value=bool(cfg.get(self.subfolders_key, False)))
+        self.interval_var = tk.IntVar(value=cfg["interval"])
+        self.captions_var = tk.BooleanVar(value=cfg["show_captions"])
+        self.filmstrip_var = tk.BooleanVar(value=cfg.get("show_filmstrip", True))
 
         self.win = tk.Toplevel(root)
         self.win.title(APP_NAME)
-        self.win.configure(bg=self.BG)
+        self.win.configure(bg=VIEWER_BG)
         sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
-        w, h = int(sw * 0.7), int(sh * 0.75)
-        self.win.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 2 - 20)}")
-        self.win.minsize(720, 480)
+        _center_window(self.win, int(min(sw * 0.7, sh * 1.6)), int(sh * 0.78))
+        self.win.minsize(640, 440)
+        dark_title_bar(self.win)
+        self.jobs = BackgroundJobs(self.win)
 
-        # -- bottom toolbar (packed first so it never gets squeezed out) ----
-        bar = ttk.Frame(self.win, padding=(10, 6))
-        bar.pack(side=tk.BOTTOM, fill=tk.X)
-
-        nav = ttk.Frame(bar)
-        nav.pack(fill=tk.X)
-        ttk.Button(nav, text="◀ Previous", command=self.prev_image).pack(side=tk.LEFT)
-        ttk.Button(nav, text="Next ▶", command=self.next_image).pack(side=tk.LEFT, padx=(6, 0))
-        self.info_var = tk.StringVar()
-        ttk.Label(nav, textvariable=self.info_var).pack(side=tk.LEFT, padx=(14, 0), fill=tk.X, expand=True)
-        ttk.Button(nav, text="▶ Start Slideshow (F5)", command=self.start_slideshow).pack(side=tk.RIGHT)
-
-        opts = ttk.Frame(bar)
-        opts.pack(fill=tk.X, pady=(6, 0))
-        ttk.Label(opts, text="Order:").pack(side=tk.LEFT)
-        self.order_var = tk.StringVar(value=_order_label(cfg["order"]))
-        order_combo = ttk.Combobox(
-            opts, textvariable=self.order_var, values=[l for l, _k in ORDER_OPTIONS],
-            state="readonly", width=28,
-        )
-        order_combo.pack(side=tk.LEFT, padx=(6, 16))
-        order_combo.bind("<<ComboboxSelected>>", self._on_order_change)
-
-        self.subfolders_var = tk.BooleanVar(value=bool(cfg.get(self.subfolders_key, False)))
-        self.subfolders_check = ttk.Checkbutton(
-            opts, text="Include subfolders", variable=self.subfolders_var,
-            command=self._on_subfolders_change,
-        )
-        self.subfolders_check.pack(side=tk.LEFT, padx=(0, 16))
-        if not self.folders:  # explicit set of files only: nothing to recurse into
-            self.subfolders_check.state(["disabled"])
-
-        ttk.Label(opts, text="Interval (s):").pack(side=tk.LEFT)
-        self.interval_var = tk.StringVar(value=str(cfg["interval"]))
-        ttk.Spinbox(opts, from_=1, to=3600, width=5, textvariable=self.interval_var).pack(
-            side=tk.LEFT, padx=(6, 16)
-        )
-        self.captions_var = tk.BooleanVar(value=cfg.get("show_captions", True))
-        ttk.Checkbutton(opts, text="Captions in slideshow", variable=self.captions_var).pack(side=tk.LEFT)
-
-        # -- image area -----------------------------------------------------
-        self.canvas = tk.Canvas(self.win, bg=self.BG, highlightthickness=0)
+        self.strip = tk.Canvas(self.win, bg=BG, height=self.STRIP_H, highlightthickness=0, bd=0)
+        self.canvas = tk.Canvas(self.win, bg=VIEWER_BG, highlightthickness=0, bd=0)
+        if self.filmstrip_var.get():
+            self.strip.pack(side=tk.BOTTOM, fill=tk.X)
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.image_item = self.canvas.create_image(0, 0, anchor=tk.CENTER)
-        self.message_item = self.canvas.create_text(
-            0, 0, text="", fill="#bbbbbb", font=("TkDefaultFont", 12), anchor=tk.CENTER
-        )
+        self.message_item = self.canvas.create_text(0, 0, text="", fill=MUTED, font=FONTS["big"])
 
-        # -- bindings ---------------------------------------------------------
-        self.win.bind("<Right>", lambda e: self.next_image())
-        self.win.bind("<Left>", lambda e: self.prev_image())
-        self.win.bind("<Next>", lambda e: self.next_image())    # Page Down
-        self.win.bind("<Prior>", lambda e: self.prev_image())   # Page Up
-        self.win.bind("<Home>", lambda e: self.show(0))
-        self.win.bind("<End>", lambda e: self.show(len(self.images) - 1))
-        self.win.bind("<F5>", lambda e: self.start_slideshow())
-        self.win.bind("<Return>", lambda e: self.start_slideshow())
-        self.win.bind("<Escape>", lambda e: self.close())
+        self.bar = CanvasPillBar(self.canvas)
+        self.bar.add("prev", icon=icon_prev, command=self.prev_image)
+        self.bar.add("count", text="0 / 0", min_w=84)
+        self.bar.add("next", icon=icon_next, command=self.next_image)
+        self.bar.add("play", icon=icon_play, text="Play", accent=True, command=self.start_slideshow, min_w=86)
+        self.bar.add("more", icon=icon_dots, command=self._open_menu)
+
+        w = self.win
+        w.bind("<Right>", lambda e: self.next_image())
+        w.bind("<Left>", lambda e: self.prev_image())
+        w.bind("<Next>", lambda e: self.next_image())    # Page Down
+        w.bind("<Prior>", lambda e: self.prev_image())   # Page Up
+        w.bind("<Home>", lambda e: self.show(0))
+        w.bind("<End>", lambda e: self.show(len(self.images) - 1))
+        w.bind("<F5>", lambda e: self.start_slideshow())
+        w.bind("<Return>", lambda e: self.start_slideshow())
+        w.bind("<space>", lambda e: self.start_slideshow())
+        w.bind("<Escape>", lambda e: self.close())
+        w.bind("<Key-f>", lambda e: self._toggle_filmstrip(flip=True))
         self.canvas.bind("<Double-Button-1>", lambda e: self.start_slideshow())
-        self.canvas.bind("<MouseWheel>", self._on_wheel)          # Windows / macOS
-        self.canvas.bind("<Button-4>", lambda e: self.prev_image())  # Linux
-        self.canvas.bind("<Button-5>", lambda e: self.next_image())
+        self.canvas.bind("<Motion>", self._on_activity)
+        for widget in (self.canvas, self.strip):
+            widget.bind("<MouseWheel>", self._on_wheel)          # Windows / macOS
+            widget.bind("<Button-4>", lambda e: self.prev_image())  # Linux
+            widget.bind("<Button-5>", lambda e: self.next_image())
         self.canvas.bind("<Configure>", self._on_resize)
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.strip.bind("<Configure>", lambda e: self._schedule_strip())
+        w.protocol("WM_DELETE_WINDOW", self.close)
 
         self.win.update_idletasks()
         self._reload(keep_path=start_path)
+        self._on_activity()
         self.win.focus_force()
 
     # -- list building ---------------------------------------------------------
@@ -647,7 +1240,7 @@ class ViewerWindow:
 
     def _reload(self, keep_path=None):
         self.win.config(cursor="watch")
-        self.info_var.set("Loading pictures…")
+        self._message("Loading pictures…")
         self.win.update_idletasks()
         try:
             images = self._collect()
@@ -659,7 +1252,7 @@ class ViewerWindow:
             self.win.config(cursor="")
 
     def _apply_order(self, keep_path=None):
-        order = _order_key(self.order_var.get())
+        order = self.order_var.get()
         order_images(self.images, order)
         idx = _index_of(self.images, keep_path)
         if order == "random" and idx > 0:
@@ -675,34 +1268,83 @@ class ViewerWindow:
             return self.images[self.index]
         return None
 
-    def _on_order_change(self, _event=None):
-        update_config(order=_order_key(self.order_var.get()))
+    # -- menu & options --------------------------------------------------------
+
+    def _open_menu(self):
+        menu = dark_menu(self.win)
+        order_menu = dark_menu(menu)
+        for label, key in ORDER_OPTIONS:
+            order_menu.add_radiobutton(label=label, value=key, variable=self.order_var,
+                                       command=self._on_order_change)
+        menu.add_cascade(label="Order", menu=order_menu)
+        menu.add_checkbutton(label="Include subfolders", variable=self.subfolders_var,
+                             command=self._on_subfolders_change,
+                             state=tk.NORMAL if self.folders else tk.DISABLED)
+        menu.add_separator()
+        interval_menu = dark_menu(menu)
+        choices = sorted(set(INTERVAL_CHOICES) | {self.interval_var.get()})
+        for sec in choices:
+            interval_menu.add_radiobutton(label=f"{sec} seconds", value=sec, variable=self.interval_var,
+                                          command=self._save_options)
+        menu.add_cascade(label="Slideshow interval", menu=interval_menu)
+        menu.add_checkbutton(label="Captions in slideshow", variable=self.captions_var,
+                             command=self._save_options)
+        menu.add_checkbutton(label="Show filmstrip   F", variable=self.filmstrip_var,
+                             command=self._toggle_filmstrip)
+        menu.add_separator()
+        menu.add_command(label="Close   Esc", command=self.close)
+        x, y = self.win.winfo_pointerxy()
+        menu.tk_popup(x, y)
+
+    def _save_options(self):
+        update_config(interval=_parse_interval(self.interval_var.get()),
+                      show_captions=bool(self.captions_var.get()),
+                      show_filmstrip=bool(self.filmstrip_var.get()))
+
+    def _on_order_change(self):
+        update_config(order=self.order_var.get())
         self._apply_order(self._current_path())
-        self.win.focus_set()
 
     def _on_subfolders_change(self):
         update_config(**{self.subfolders_key: bool(self.subfolders_var.get())})
         self._reload(self._current_path())
-        self.win.focus_set()
+
+    def _toggle_filmstrip(self, flip=False):
+        if flip:
+            self.filmstrip_var.set(not self.filmstrip_var.get())
+        if self.filmstrip_var.get():
+            self.strip.pack(side=tk.BOTTOM, fill=tk.X, before=self.canvas)
+            self._schedule_strip()
+        else:
+            self.strip.pack_forget()
+        self._save_options()
 
     # -- display ---------------------------------------------------------------
 
     def _canvas_size(self):
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         if w <= 10 or h <= 10:
-            w, h = self.win.winfo_width(), self.win.winfo_height() - 80
+            w, h = self.win.winfo_width(), self.win.winfo_height() - self.STRIP_H
         return max(w, 50), max(h, 50)
 
     def _target(self):
         return (self.win.winfo_screenwidth(), self.win.winfo_screenheight())
 
+    def _message(self, text):
+        w, h = self._canvas_size()
+        self.canvas.coords(self.message_item, w // 2, h // 2)
+        self.canvas.itemconfig(self.message_item, text=text)
+
     def show(self, index):
         if not self.images:
             self._current_pil = None
+            self._tk_image = None
             self.canvas.itemconfig(self.image_item, image="")
-            self._show_message("No pictures found here.")
-            self.info_var.set("0 pictures")
+            self._message("No pictures here")
+            self.bar.update("count", text="0 / 0")
+            self.canvas.delete("info")
             self.win.title(APP_NAME)
+            self._draw_strip()
             return
         self.index = index % len(self.images)
         path = self.images[self.index]
@@ -718,21 +1360,16 @@ class ViewerWindow:
         if pil is None:
             self.canvas.itemconfig(self.image_item, image="")
             self._tk_image = None
-            self._show_message(f"Cannot open {os.path.basename(path)}")
+            self._message(f"Can't open {os.path.basename(path)}")
         else:
-            self._show_message("")
+            self._message("")
             self._render()
 
-        name = os.path.basename(path)
-        folder = os.path.dirname(path)
-        self.info_var.set(f"{self.index + 1} / {len(self.images)}    {name}    —    {folder}")
-        self.win.title(f"{name} — {APP_NAME}")
+        self.bar.update("count", text=f"{self.index + 1} / {len(self.images)}")
+        self._draw_overlays()
+        self.win.title(f"{os.path.basename(path)} — {APP_NAME}")
+        self._draw_strip()
         self._prefetch_neighbours()
-
-    def _show_message(self, text):
-        w, h = self._canvas_size()
-        self.canvas.coords(self.message_item, w // 2, h // 2)
-        self.canvas.itemconfig(self.message_item, text=text)
 
     def _render(self):
         if self._current_pil is None:
@@ -743,6 +1380,17 @@ class ViewerWindow:
         self._tk_image = ImageTk.PhotoImage(img)
         self.canvas.coords(self.image_item, w // 2, h // 2)
         self.canvas.itemconfig(self.image_item, image=self._tk_image)
+
+    def _draw_overlays(self):
+        w, h = self._canvas_size()
+        self.bar.place(w / 2, h - 18)
+        path = self._current_path()
+        if path:
+            folder = os.path.basename(os.path.dirname(path)) or os.path.dirname(path)
+            name = _elide(os.path.basename(path), FONTS["bold"], max(120, w // 2))
+            draw_chip_text(self.canvas, 16, 16, [(name, FONTS["bold"], TEXT), (folder, FONTS["body"], MUTED)],
+                           "info")
+            self.canvas.itemconfigure("info", state="normal" if self.bar.visible else "hidden")
 
     def _prefetch_neighbours(self):
         if len(self.images) < 2:
@@ -768,15 +1416,102 @@ class ViewerWindow:
         if missing:
             threading.Thread(target=worker, args=(missing,), daemon=True).start()
 
+    # -- filmstrip -------------------------------------------------------------
+
+    def _schedule_strip(self):
+        if self._strip_job is None and not self._closed:
+            self._strip_job = self.win.after_idle(self._draw_strip)
+
+    def _draw_strip(self):
+        self._strip_job = None
+        c = self.strip
+        c.delete("all")
+        if not self.filmstrip_var.get() or not self.images:
+            return
+        width = c.winfo_width()
+        if width <= 10:
+            return
+        tw, th = self.THUMB
+        step = tw + 8
+        cy = self.STRIP_H / 2
+        span = int(width / 2 / step) + 1
+        wanted = set()
+        for d in range(-span, span + 1):
+            i = self.index + d
+            if not 0 <= i < len(self.images):
+                continue
+            path = self.images[i]
+            wanted.add(path)
+            x = width / 2 + d * step
+            tag = f"thumb{i}"
+            photo = self._thumbs.get(path)
+            if photo is not None:
+                self._thumbs.move_to_end(path)
+                c.create_image(x, cy, image=photo, tags=(tag,))
+            else:
+                round_rect(c, x - tw / 2, cy - th / 2, x + tw / 2, cy + th / 2, 6,
+                           fill=SURFACE, outline=SURFACE, tags=(tag,))
+                self._request_thumb(path)
+            if d == 0:
+                round_rect(c, x - tw / 2 - 4, cy - th / 2 - 4, x + tw / 2 + 4, cy + th / 2 + 4, 9,
+                           fill="", outline=ACCENT, width=2)
+            c.tag_bind(tag, "<ButtonRelease-1>", lambda e, i=i: self.show(i))
+        self._strip_wanted = wanted
+        c.config(cursor="hand2")
+
+    def _request_thumb(self, path):
+        if path in self._thumb_pending:
+            return
+        self._thumb_pending.add(path)
+
+        def work(p):
+            if p not in self._strip_wanted:
+                return None  # scrolled away before we got to it
+            return make_thumbnail(p, self.THUMB, radius=6)
+
+        self.jobs.submit(work, lambda img, p=path: self._on_thumb(p, img), path)
+
+    def _on_thumb(self, path, img):
+        self._thumb_pending.discard(path)
+        if self._closed or img is None:
+            return
+        self._thumbs[path] = ImageTk.PhotoImage(img)
+        while len(self._thumbs) > self.THUMB_CACHE:
+            self._thumbs.popitem(last=False)
+        self._schedule_strip()
+
+    # -- overlay auto-hide -------------------------------------------------------
+
+    def _on_activity(self, _event=None):
+        if not self.bar.visible:
+            self.bar.show()
+            self.canvas.itemconfigure("info", state="normal")
+        if self._hide_job:
+            self.win.after_cancel(self._hide_job)
+        self._hide_job = self.win.after(CONTROLS_HIDE_DELAY_MS, self._hide_overlay)
+
+    def _hide_overlay(self):
+        self._hide_job = None
+        px = self.canvas.winfo_pointerx() - self.canvas.winfo_rootx()
+        py = self.canvas.winfo_pointery() - self.canvas.winfo_rooty()
+        if self.bar.contains(px, py):
+            self._hide_job = self.win.after(CONTROLS_HIDE_DELAY_MS, self._hide_overlay)
+            return
+        self.bar.hide()
+        self.canvas.itemconfigure("info", state="hidden")
+
+    # -- events -------------------------------------------------------------------
+
     def _on_resize(self, _event=None):
         if self._resize_job:
             self.win.after_cancel(self._resize_job)
-        self._resize_job = self.win.after(100, self._after_resize)
+        self._resize_job = self.win.after(80, self._after_resize)
 
     def _after_resize(self):
         self._resize_job = None
         self._render()
-        self._show_message(self.canvas.itemcget(self.message_item, "text"))
+        self._message(self.canvas.itemcget(self.message_item, "text"))
+        self._draw_overlays()
 
     def _on_wheel(self, event):
         if event.delta > 0:
@@ -797,16 +1532,15 @@ class ViewerWindow:
     def start_slideshow(self):
         if not self.images or self._slideshow_open:
             return
-        interval = _parse_interval(self.interval_var.get())
-        update_config(interval=interval, show_captions=bool(self.captions_var.get()))
+        self._save_options()
         self._slideshow_open = True
         self.win.withdraw()
         SlideshowWindow(
             self.root,
             list(self.images),
-            interval=interval,
+            interval=_parse_interval(self.interval_var.get()),
             show_captions=bool(self.captions_var.get()),
-            order=_order_key(self.order_var.get()),
+            order=self.order_var.get(),
             on_close=self._on_slideshow_close,
             start_index=self.index,
         )
@@ -814,15 +1548,25 @@ class ViewerWindow:
     def _on_slideshow_close(self, last_path=None):
         self._slideshow_open = False
         cfg = load_config()
-        self.interval_var.set(str(cfg["interval"]))  # may have been changed with +/-
+        self.interval_var.set(cfg["interval"])  # may have been changed with +/-
         self.win.deiconify()
         self.win.focus_force()
         idx = _index_of(self.images, last_path)
         self.show(idx if idx >= 0 else self.index)
+        self._on_activity()
 
     def close(self):
-        update_config(interval=_parse_interval(self.interval_var.get()),
-                      show_captions=bool(self.captions_var.get()))
+        if self._closed:
+            return
+        self._closed = True
+        self._save_options()
+        self.jobs.stop()
+        for job in (self._hide_job, self._resize_job, self._strip_job):
+            if job:
+                try:
+                    self.win.after_cancel(job)
+                except tk.TclError:
+                    pass
         self.win.destroy()
         if self.on_close:
             self.on_close()
@@ -833,7 +1577,7 @@ class ViewerWindow:
 # ---------------------------------------------------------------------------
 
 class SlideshowWindow:
-    """Fullscreen slideshow with playback controls and auto-hiding overlay."""
+    """Fullscreen slideshow with a floating, auto-hiding control bar."""
 
     def __init__(self, parent, images, interval, show_captions, order, on_close, start_index=0):
         self.parent = parent
@@ -847,6 +1591,8 @@ class SlideshowWindow:
         self._closed = False
         self._after_id = None
         self._hide_controls_id = None
+        self._resize_job = None
+        self._current_pil = None
         self._tk_image = None  # keep a reference so it isn't garbage-collected
         self._next_cache = {}  # index -> PIL Image, simple 1-ahead prefetch
         self._prefetch_lock = threading.Lock()
@@ -873,23 +1619,19 @@ class SlideshowWindow:
         self.win.update()
         self.win.focus_force()
 
-        self.canvas = tk.Canvas(self.win, bg="black", highlightthickness=0)
+        self.canvas = tk.Canvas(self.win, bg="black", highlightthickness=0, bd=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
         self.image_item = self.canvas.create_image(0, 0, anchor=tk.CENTER)
 
-        self.caption_var = tk.StringVar()
-        self.caption_label = tk.Label(
-            self.win,
-            textvariable=self.caption_var,
-            bg="black",
-            fg="white",
-            font=("TkDefaultFont", 11),
-            anchor="w",
-        )
-
-        # Controls overlay (auto-hides after inactivity)
-        self.controls = tk.Frame(self.win, bg="#111111")
-        self._build_controls()
+        self.bar = CanvasPillBar(self.canvas)
+        self.bar.add("prev", icon=icon_prev, command=lambda: self.prev_image(manual=True))
+        self.bar.add("play", icon=icon_pause, accent=True, command=self.toggle_play, min_w=52)
+        self.bar.add("next", icon=icon_next, command=lambda: self.next_image(manual=True))
+        self.bar.add("slower", icon=icon_minus, command=lambda: self.adjust_interval(-1))
+        self.bar.add("interval", text=f"{self.interval} s", min_w=52)
+        self.bar.add("faster", icon=icon_plus, command=lambda: self.adjust_interval(1))
+        self.bar.add("count", text="", min_w=84, muted=True)
+        self.bar.add("close", icon=icon_close, command=self.close)
 
         self.win.bind("<Escape>", lambda e: self.close())
         self.win.bind("<space>", lambda e: self.toggle_play())
@@ -899,57 +1641,48 @@ class SlideshowWindow:
         self.win.bind("<Configure>", self._on_resize)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
 
-        self._resize_job = None
         self._show_current(initial=True)
-        self._schedule_hide_controls()
+        self._on_activity()
         self._schedule_advance()
 
-    def _build_controls(self):
-        for child in self.controls.winfo_children():
-            child.destroy()
-
-        btn_opts = dict(bg="#111111", fg="white", activebackground="#333333",
-                        activeforeground="white", bd=0, padx=10, pady=6,
-                        font=("TkDefaultFont", 11))
-
-        tk.Button(self.controls, text="⏮ Prev", command=lambda: self.prev_image(manual=True), **btn_opts).pack(side=tk.LEFT)
-        self.play_btn = tk.Button(self.controls, text="⏸ Pause", command=self.toggle_play, **btn_opts)
-        self.play_btn.pack(side=tk.LEFT)
-        tk.Button(self.controls, text="Next ⏭", command=lambda: self.next_image(manual=True), **btn_opts).pack(side=tk.LEFT)
-
-        tk.Label(self.controls, text="Interval:", bg="#111111", fg="white",
-                 font=("TkDefaultFont", 11)).pack(side=tk.LEFT, padx=(20, 4))
-        tk.Button(self.controls, text="−", command=lambda: self.adjust_interval(-1), **btn_opts).pack(side=tk.LEFT)
-        self.interval_label = tk.Label(self.controls, text=f"{self.interval}s", bg="#111111",
-                                       fg="white", width=4, font=("TkDefaultFont", 11))
-        self.interval_label.pack(side=tk.LEFT)
-        tk.Button(self.controls, text="+", command=lambda: self.adjust_interval(1), **btn_opts).pack(side=tk.LEFT)
-
-        self.counter_label = tk.Label(self.controls, bg="#111111", fg="#aaaaaa",
-                                      font=("TkDefaultFont", 10))
-        self.counter_label.pack(side=tk.LEFT, padx=(20, 0))
-
-        tk.Button(self.controls, text="Exit (Esc)", command=self.close, **btn_opts).pack(side=tk.RIGHT)
-
     # -- image display -----------------------------------------------------
+
+    def _size(self):
+        w, h = self.win.winfo_width(), self.win.winfo_height()
+        # Guard against a not-yet-realized/mis-sized window (seen on some
+        # window managers) by falling back to the actual screen size.
+        if w <= 10 or h <= 10:
+            w, h = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        return w, h
 
     def _load_display_image(self, path):
         return load_image(path, (self.win.winfo_screenwidth(), self.win.winfo_screenheight()))
 
     def _fit_and_render(self, pil_img):
         self.win.update_idletasks()
-        win_w = self.win.winfo_width()
-        win_h = self.win.winfo_height()
-        # Guard against a not-yet-realized/mis-sized window (seen on some
-        # window managers) by falling back to the actual screen size.
-        if win_w <= 10 or win_h <= 10:
-            win_w = self.win.winfo_screenwidth()
-            win_h = self.win.winfo_screenheight()
+        win_w, win_h = self._size()
         img_copy = pil_img.copy()
         img_copy.thumbnail((win_w, win_h), Image.LANCZOS)
         self._tk_image = ImageTk.PhotoImage(img_copy)
         self.canvas.coords(self.image_item, win_w // 2, win_h // 2)
         self.canvas.itemconfig(self.image_item, image=self._tk_image)
+        self._draw_overlays()
+
+    def _draw_overlays(self):
+        w, h = self._size()
+        self.bar.place(w / 2, h - 28)
+        self.canvas.delete("caption")
+        if self.show_captions and self.images:
+            path = self.images[self.index]
+            folder = os.path.basename(os.path.dirname(path)) or path
+            draw_chip_text(self.canvas, 20, h - 20,
+                           [(os.path.basename(path), FONTS["bold"], TEXT), (folder, FONTS["body"], MUTED)],
+                           "caption", anchor="sw")
+            # Keep the caption clear of the centered control bar.
+            bb = self.canvas.bbox("caption")
+            if bb and self.bar.bbox and bb[2] > self.bar.bbox[0] - 10:
+                self.canvas.move("caption", 0, -(self.bar.H + 14))
+        self.bar.redraw()
 
     def _show_current(self, initial=False):
         if not self.images:
@@ -967,16 +1700,8 @@ class SlideshowWindow:
             return
 
         self._current_pil = pil_img
+        self.bar.update("count", text=f"{self.index + 1} / {len(self.images)}")
         self._fit_and_render(pil_img)
-
-        if self.show_captions:
-            folder = os.path.basename(os.path.dirname(path)) or path
-            self.caption_var.set(f"{os.path.basename(path)}   —   {folder}")
-            self.caption_label.place(relx=0, rely=1.0, anchor="sw", x=12, y=-8)
-        else:
-            self.caption_label.place_forget()
-
-        self.counter_label.config(text=f"{self.index + 1} / {len(self.images)}")
         self._prefetch_next()
 
     def _remove_current_and_advance(self):
@@ -985,7 +1710,7 @@ class SlideshowWindow:
         with self._prefetch_lock:
             self._next_cache.clear()
         if not self.images:
-            messagebox.showinfo(APP_NAME, "No more readable images.")
+            messagebox.showinfo(APP_NAME, "No more readable images.", parent=self.win)
             self.close()
             return
         if self.index >= len(self.images):
@@ -1014,7 +1739,8 @@ class SlideshowWindow:
         self._resize_job = self.win.after(150, self._rerender_current)
 
     def _rerender_current(self):
-        if getattr(self, "_current_pil", None) is not None:
+        self._resize_job = None
+        if self._current_pil is not None:
             self._fit_and_render(self._current_pil)
 
     # -- navigation & playback ----------------------------------------------
@@ -1046,7 +1772,7 @@ class SlideshowWindow:
 
     def toggle_play(self):
         self.playing = not self.playing
-        self.play_btn.config(text="⏸ Pause" if self.playing else "▶ Play")
+        self.bar.update("play", icon=icon_pause if self.playing else icon_play)
         if self.playing:
             self._schedule_advance()
         elif self._after_id:
@@ -1055,7 +1781,7 @@ class SlideshowWindow:
 
     def adjust_interval(self, delta):
         self.interval = max(1, self.interval + delta)
-        self.interval_label.config(text=f"{self.interval}s")
+        self.bar.update("interval", text=f"{self.interval} s")
         update_config(interval=self.interval)
         if self.playing:
             self._restart_timer()
@@ -1078,18 +1804,28 @@ class SlideshowWindow:
     # -- controls overlay auto-hide ------------------------------------------
 
     def _on_activity(self, _event=None):
-        if not self.controls.winfo_ismapped():
-            self.controls.place(relx=0.5, rely=1.0, anchor="s", y=-16)
-        self._schedule_hide_controls()
-
-    def _schedule_hide_controls(self):
+        if not self.bar.visible:
+            self.bar.show()
+        try:
+            self.canvas.config(cursor="")
+        except tk.TclError:
+            pass
         if self._hide_controls_id:
             self.win.after_cancel(self._hide_controls_id)
-        self.controls.place(relx=0.5, rely=1.0, anchor="s", y=-16)
         self._hide_controls_id = self.win.after(CONTROLS_HIDE_DELAY_MS, self._hide_controls)
 
     def _hide_controls(self):
-        self.controls.place_forget()
+        self._hide_controls_id = None
+        px = self.canvas.winfo_pointerx() - self.canvas.winfo_rootx()
+        py = self.canvas.winfo_pointery() - self.canvas.winfo_rooty()
+        if self.bar.contains(px, py):
+            self._hide_controls_id = self.win.after(CONTROLS_HIDE_DELAY_MS, self._hide_controls)
+            return
+        self.bar.hide()
+        try:
+            self.canvas.config(cursor="none")
+        except tk.TclError:
+            pass
 
     def close(self):
         if self._closed:
@@ -1112,32 +1848,24 @@ class SlideshowWindow:
 
 def main():
     argv = sys.argv[1:]
+    root = tk.Tk()
+    init_fonts(root)
 
     if argv:
         # Launched via "Open With" / double-click / a shortcut on one or more
         # images (or a folder): open the windowed viewer on them. From there
         # the user can browse and start the slideshow manually.
-        target = parse_cli_args(argv)
-        root = tk.Tk()
         root.withdraw()
+        target = parse_cli_args(argv)
         if not target:
-            messagebox.showerror(
-                APP_NAME, "No supported image files were found at the given path(s)."
-            )
+            messagebox.showerror(APP_NAME, "No supported image files were found at the given path(s).")
             root.destroy()
             return
-
-        ViewerWindow(
-            root,
-            folders=target["folders"],
-            files=target["files"],
-            start_path=target["start"],
-            on_close=root.destroy,
-        )
+        ViewerWindow(root, folders=target["folders"], files=target["files"],
+                     start_path=target["start"], on_close=root.destroy)
         root.mainloop()
         return
 
-    root = tk.Tk()
     SetupWindow(root)
     root.mainloop()
 
