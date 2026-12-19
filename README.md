@@ -1,9 +1,9 @@
 # Slideshow Presenter
 
-A lightweight, standalone photo slideshow app for Ubuntu Linux. Pick one or
-more folders, it recursively finds every image inside them, orders them the
-way you choose, and plays a fullscreen slideshow. It can also be launched
-directly on an image (or a batch of images) via "Open With" or a shortcut.
+A lightweight, standalone photo viewer and slideshow app (Ubuntu Linux and Windows). Pick one or
+more folders (optionally including subfolders), order the pictures the
+way you choose, and play a fullscreen slideshow. Launched on a picture, it
+opens a windowed viewer where you can browse the folder and start the slideshow.
 
 ## Running it
 
@@ -21,18 +21,37 @@ directly on an image (or a batch of images) via "Open With" or a shortcut.
 
 ## Using it
 
-- **Setup window**: click "Add Folder…" to add as many folders as you like
-  (subfolders are scanned too). Set the interval, display order, and
-  whether to show captions, then click "Start Slideshow". The window sizes
-  itself to fit everything automatically — no manual resizing needed. Your
-  settings are remembered for next time
-  (`~/.config/slideshow-presenter/config.json`).
+- **Setup window**: click "Add Folder…" to add as many folders as you like.
+  Set the interval, display order, whether to include subfolders and whether
+  to show captions, then click **Start Slideshow** (fullscreen) or
+  **Browse in Window** (the windowed viewer below). The window sizes itself
+  to fit everything automatically. Your settings are remembered for next
+  time (`~/.config/slideshow-presenter/config.json`).
+- **Include pictures from subfolders**: when ticked, every subfolder of the
+  chosen folders is scanned too; untick it to use only the pictures sitting
+  directly in those folders.
 - **Order**: choose how images are sequenced —
-  - *Shuffle (random)* — shuffled at the start, and reshuffled each time it
-    loops back to the beginning so long runs keep feeling fresh.
-  - *Name (A→Z)* — alphabetical by filename, stays in that stable order.
-  - *Date (newest first)* / *Date (oldest first)* — by file modification
-    time, stays in that stable order.
+  - *Shuffle (random)* — reshuffled each time the slideshow loops.
+  - *Name (A→Z / Z→A)* — natural sort, so `img2` comes before `img10`.
+  - *Date modified* (newest / oldest first).
+  - *Date added* (newest / oldest first) — when the file was created or
+    copied into the folder.
+  - *Date taken* (newest / oldest first) — from the photo's EXIF data,
+    falling back to the modified date for files without it.
+  - *File size* (largest / smallest first).
+  - *Folder, then name* — grouped by folder.
+- **Windowed viewer** (opens when you launch the app on a picture, or via
+  "Browse in Window"):
+  - Shows the picture in a normal, resizable window.
+  - `←` / `→`, `Page Up` / `Page Down`, the mouse wheel or the
+    Previous/Next buttons move between the pictures in the same folder;
+    `Home` / `End` jump to the first / last one.
+  - Change the order, tick *Include subfolders*, set the interval and
+    captions right in the toolbar.
+  - **Start Slideshow** (or `F5`, `Enter`, or double-click the picture)
+    starts the fullscreen slideshow from the current picture. Exiting the
+    slideshow brings you back to the viewer on the picture you stopped at.
+  - `Esc` closes the viewer.
 - **During the slideshow**:
   - Move the mouse to reveal the control bar (auto-hides after ~2.5s).
   - `Space` — play/pause · `←` / `→` — previous/next image · `Esc` — exit.
@@ -44,9 +63,8 @@ Supported formats: JPG, PNG, GIF, BMP, TIFF, WEBP.
 
 ## Opening it as a shortcut / "Open With" on images
 
-The app accepts file and folder paths as command-line arguments, which lets
-you launch it straight into a fullscreen slideshow instead of the setup
-screen:
+The app accepts file and folder paths as command-line arguments, which opens
+the windowed viewer on them instead of the setup screen:
 
 ```bash
 ./slideshow-presenter /path/to/photo.jpg        # whole folder, starting on this photo
@@ -58,10 +76,11 @@ screen:
   one you picked.
 - **Several images** (e.g. multi-selected in a file manager) → shows
   exactly that set, in your chosen order.
-- A **folder** → behaves like adding that folder in the setup window.
+- A **folder** → shows the pictures in that folder.
 
-It uses your last-saved interval/order/caption settings, and `Esc` quits
-the app entirely (there's no setup window to return to in this mode).
+Whether subfolders are included is remembered separately for this mode
+(off by default, so clicking a picture shows just its own folder). Closing
+the viewer quits the app.
 
 ### Add it to your app menu / "Open With" list
 
@@ -74,7 +93,7 @@ cat > ~/.local/share/applications/slideshow-presenter.desktop <<EOF
 [Desktop Entry]
 Type=Application
 Name=Slideshow Presenter
-Comment=Shuffle-play photos from multiple folders as a fullscreen slideshow
+Comment=View photos and play them as a fullscreen slideshow
 Exec=$HOME/.local/bin/slideshow-presenter %F
 Icon=image-x-generic
 Terminal=false
@@ -107,6 +126,13 @@ gio set ~/Desktop/slideshow-presenter.desktop "metadata::trusted" true
 
 (The `gio set ... trusted true` step is what GNOME Files needs to let you
 double-click it instead of just showing it as untrusted text.)
+
+### Windows
+
+Build the `.exe` (see below), then right-click any picture → *Open with* →
+*Choose another app* → *Choose an app on your PC* and pick
+`dist\slideshow-presenter.exe`. Tick *Always use this app* to make
+double-clicking a picture open it in the viewer.
 
 ## Source
 
